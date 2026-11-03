@@ -84,6 +84,8 @@ function toYearMonth(dateStr) {
   return null;
 }
 
+const SPREADSHEET_ID = "1JmvTv2QP1INdgvLIAoYBlnevvQKDmvnjsDxHyjQPTPg";
+
 // ─── Main Handler ─────────────────────────────────────────────────────────────
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -92,10 +94,7 @@ export default async function handler(req, res) {
   if (req.method === "OPTIONS") return res.status(200).end();
 
   try {
-    const { sheetUrl } = req.body;
-    if (!sheetUrl) return res.status(400).json({ error: "sheetUrl is required" });
-
-    const spreadsheetId = extractSheetId(sheetUrl);
+    const spreadsheetId = SPREADSHEET_ID;
     const auth = getAuth();
     const sheets = google.sheets({ version: "v4", auth });
 
