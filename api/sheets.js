@@ -53,25 +53,41 @@ function getAuth() {
   });
 }
 
-// ─── Fetch a full tab as array of row objects ─────────────────────────────────
-async function fetchTab(sheets, spreadsheetId, tabName) {
-  const res = await sheets.spreadsheets.values.get({ spreadsheetId, range: tabName });
-  const [headers, ...rows] = res.data.values || [];
-  if (!headers) return [];
+// ─── Get total row count for a tab ───────────────────────────────────────────
+async function getRowCount(sheets, spreadsheetId, tabName) {
+  const res = await sheets.spreadsheets.get({
+    spreadsheetId,
+    ranges: [tabName],
+    includeGridData: false,
+  });
+  const sheet = res.data.sheets?.[0];
+  return sheet?.properties?.gridProperties?.rowCount || 50000;
+}
+
+// ─── Fetch only the last N rows of a tab ─────────────────────────────────────
+async function fetchTabRecent(sheets, spreadsheetId, tabName, maxRows = 15000) {
+  const headerRes = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: `${tabName}!1:1`,
+  });
+  const headers = (headerRes.data.values?.[0] || []).map(h => h.trim());
+  if (!headers.length) return [];
+
+  const totalRows = await getRowCount(sheets, spreadsheetId, tabName);
+  const startRow = Math.max(2, totalRows - maxRows + 1);
+  const range = `${tabName}!${startRow}:${totalRows}`;
+
+  const dataRes = await sheets.spreadsheets.values.get({ spreadsheetId, range });
+  const rows = dataRes.data.values || [];
+
   return rows.map(row => {
     const obj = {};
-    headers.forEach((h, i) => { obj[h.trim()] = (row[i] || "").trim(); });
+    headers.forEach((h, i) => { obj[h] = (row[i] || "").trim(); });
     return obj;
   });
 }
 
-function extractSheetId(url) {
-  const match = url.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-  if (!match) throw new Error("Invalid Google Sheets URL.");
-  return match[1];
-}
-
-// ─── Parse MM/DD/YYYY explicitly to avoid JS Date ambiguity ──────────────────
+// ─── Parse date strings to YYYY-MM ───────────────────────────────────────────
 function toYearMonth(dateStr) {
   if (!dateStr) return null;
   const s = dateStr.trim();
@@ -84,30 +100,28 @@ function toYearMonth(dateStr) {
   return null;
 }
 
+const SPREADSHEET_ID = "1JmvTv2QP1INdgvLIAoYBlnevvQKDmvnjsDxHyjQPTPg";
+const MAX_ROWS = 15000;
+
 // ─── Main Handler ─────────────────────────────────────────────────────────────
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   if (req.method === "OPTIONS") return res.status(200).end();
-  if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
   try {
-    const { sheetUrl } = req.body;
-    if (!sheetUrl) return res.status(400).json({ error: "sheetUrl is required" });
-
-    const spreadsheetId = extractSheetId(sheetUrl);
+    const spreadsheetId = SPREADSHEET_ID;
     const auth = getAuth();
     const sheets = google.sheets({ version: "v4", auth });
 
     const [revenueRows, expenseRows] = await Promise.all([
-      fetchTab(sheets, spreadsheetId, "Revenue"),
-      fetchTab(sheets, spreadsheetId, "Expenses"),
+      fetchTabRecent(sheets, spreadsheetId, "Revenue", MAX_ROWS),
+      fetchTabRecent(sheets, spreadsheetId, "Expenses", MAX_ROWS),
     ]);
 
-    // ── Build project map for metadata (partner, product, country, images) ───
     const projectMeta = {};
-    const ensureMeta = (row, dateStr) => {
+    const ensureMeta = (row) => {
       const id = String(row["Project Id"] || row["Project ID"] || "").trim();
       if (!id) return null;
       if (!projectMeta[id]) {
@@ -123,18 +137,17 @@ export default async function handler(req, res) {
       return id;
     };
 
-    // ── Revenue: one record per project+month combination ────────────────────
-    // Key: "projectId|YYYY-MM"
     const revenueByProjectMonth = {};
     for (const row of revenueRows) {
-      const id = ensureMeta(row, row["Revenue Date"]);
+      const id = ensureMeta(row);
       if (!id) continue;
       const month = toYearMonth(row["Revenue Date"]) || "Unknown";
       const key = `${id}|${month}`;
       if (!revenueByProjectMonth[key]) {
-        revenueByProjectMonth[key] = { id, month, revenue: { deliverablesApproved:0, additionalDeliverables:0, lastMinuteReschedule:0, travel:0, other:0 } };
+        revenueByProjectMonth[key] = { id, month, approvals:0, revenue: { deliverablesApproved:0, additionalDeliverables:0, lastMinuteReschedule:0, travel:0, other:0 } };
       }
       const lineItem = (row["Revenue Line Item"] || "").trim().toLowerCase();
+      if (lineItem === "deliverables approved") revenueByProjectMonth[key].approvals += 1;
       const mappedKey = REVENUE_MAP[lineItem];
       if (mappedKey) {
         const amount = parseFloat((row["Revenue Amount"] || "0").replace(/[$,]/g, "")) || 0;
@@ -142,10 +155,9 @@ export default async function handler(req, res) {
       }
     }
 
-    // ── Expenses: one record per project+month combination ───────────────────
     const expensesByProjectMonth = {};
     for (const row of expenseRows) {
-      const id = ensureMeta(row, row["Expense Date"]);
+      const id = ensureMeta(row);
       if (!id) continue;
       const month = toYearMonth(row["Expense Date"]) || "Unknown";
       const key = `${id}|${month}`;
@@ -160,7 +172,6 @@ export default async function handler(req, res) {
       }
     }
 
-    // ── Merge into final project+month records ────────────────────────────────
     const allKeys = new Set([...Object.keys(revenueByProjectMonth), ...Object.keys(expensesByProjectMonth)]);
     const result = [];
     for (const key of allKeys) {
@@ -169,13 +180,14 @@ export default async function handler(req, res) {
       const rev = revenueByProjectMonth[key]?.revenue || { deliverablesApproved:0, additionalDeliverables:0, lastMinuteReschedule:0, travel:0, other:0 };
       const exp = expensesByProjectMonth[key]?.expenses || { base:0, additionalDeliverables:0, lastMinuteReschedule:0, travel:0, other:0 };
       result.push({
-        id: `${id}_${month}`,  // unique key per project+month
+        id: `${id}_${month}`,
         projectId: id,
         partner: meta.partner,
         product: meta.product,
         country: meta.country,
         numImages: meta.numImages,
         month,
+        approvals: revenueByProjectMonth[key]?.approvals || 0,
         revenue: rev,
         expenses: exp,
       });
