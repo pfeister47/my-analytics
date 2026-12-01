@@ -1,6 +1,4 @@
-import { google } from "googleapis";
-
-// ─── Line Item Mappings (all keys lowercased for case-insensitive matching) ───
+﻿import { google } from "googleapis";
 
 const REVENUE_MAP = {
   "additional deliverables": "additionalDeliverables",
@@ -29,7 +27,6 @@ const EXPENSE_MAP = {
   "fewer deliverables":      "additionalDeliverables",
 };
 
-// ─── Country normalisation ────────────────────────────────────────────────────
 const COUNTRY_MAP = {
   "us": "USA", "usa": "USA", "united states": "USA",
   "au": "Australia", "australia": "Australia",
@@ -43,7 +40,6 @@ const COUNTRY_MAP = {
 };
 const normalizeCountry = raw => COUNTRY_MAP[(raw||"").trim().toLowerCase()] || (raw||"").trim();
 
-// ─── Auth ─────────────────────────────────────────────────────────────────────
 function getAuth() {
   const raw = process.env.GOOGLE_SERVICE_ACCOUNT_KEY;
   if (!raw) throw new Error("GOOGLE_SERVICE_ACCOUNT_KEY environment variable is not set.");
@@ -53,19 +49,9 @@ function getAuth() {
   });
 }
 
-// ─── Get total row count for a tab ───────────────────────────────────────────
-async function getRowCount(sheets, spreadsheetId, tabName) {
-  const res = await sheets.spreadsheets.get({
-    spreadsheetId,
-    ranges: [tabName],
-    includeGridData: false,
-  });
-  const sheet = res.data.sheets?.[0];
-  return sheet?.properties?.gridProperties?.rowCount || 50000;
-}
+const CHUNK_SIZE = 2000;
 
-// ─── Fetch only the last N rows of a tab ─────────────────────────────────────
-async function fetchTabRecent(sheets, spreadsheetId, tabName, maxRows = 15000) {
+async function fetchTabChunked(sheets, spreadsheetId, tabName) {
   const headerRes = await sheets.spreadsheets.values.get({
     spreadsheetId,
     range: `${tabName}!1:1`,
@@ -73,21 +59,47 @@ async function fetchTabRecent(sheets, spreadsheetId, tabName, maxRows = 15000) {
   const headers = (headerRes.data.values?.[0] || []).map(h => h.trim());
   if (!headers.length) return [];
 
-  const totalRows = await getRowCount(sheets, spreadsheetId, tabName);
-  const startRow = Math.max(2, totalRows - maxRows + 1);
-  const range = `${tabName}!${startRow}:${totalRows}`;
+  const MAX_ROWS = 10000;
+  let totalRows = MAX_ROWS;
+  try {
+    const meta = await sheets.spreadsheets.get({
+      spreadsheetId,
+      ranges: [tabName],
+      includeGridData: false,
+    });
+    totalRows = meta.data.sheets?.[0]?.properties?.gridProperties?.rowCount || MAX_ROWS;
+  } catch(e) {}
 
-  const dataRes = await sheets.spreadsheets.values.get({ spreadsheetId, range });
-  const rows = dataRes.data.values || [];
+  let startRow = Math.max(2, totalRows - MAX_ROWS + 1);
+  const allRows = [];
+  const maxChunks = Math.ceil(MAX_ROWS / CHUNK_SIZE);
+  let chunksFetched = 0;
 
-  return rows.map(row => {
-    const obj = {};
-    headers.forEach((h, i) => { obj[h] = (row[i] || "").trim(); });
-    return obj;
-  });
+  while (chunksFetched < maxChunks) {
+    const endRow = startRow + CHUNK_SIZE - 1;
+    try {
+      const res = await sheets.spreadsheets.values.get({
+        spreadsheetId,
+        range: `${tabName}!${startRow}:${endRow}`,
+      });
+      const rows = res.data.values || [];
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        const obj = {};
+        headers.forEach((h, i) => { obj[h] = (row[i] || "").trim(); });
+        allRows.push(obj);
+      }
+      if (rows.length < CHUNK_SIZE) break;
+      startRow = endRow + 1;
+    } catch(e) {
+      console.error(`Chunk failed ${tabName} ${startRow}-${endRow}:`, e.message);
+      startRow = endRow + 1;
+    }
+    chunksFetched++;
+  }
+  return allRows;
 }
 
-// ─── Parse date strings to YYYY-MM ───────────────────────────────────────────
 function toYearMonth(dateStr) {
   if (!dateStr) return null;
   const s = dateStr.trim();
@@ -101,9 +113,7 @@ function toYearMonth(dateStr) {
 }
 
 const SPREADSHEET_ID = "1JmvTv2QP1INdgvLIAoYBlnevvQKDmvnjsDxHyjQPTPg";
-const MAX_ROWS = 15000;
 
-// ─── Main Handler ─────────────────────────────────────────────────────────────
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -111,14 +121,11 @@ export default async function handler(req, res) {
   if (req.method === "OPTIONS") return res.status(200).end();
 
   try {
-    const spreadsheetId = SPREADSHEET_ID;
     const auth = getAuth();
     const sheets = google.sheets({ version: "v4", auth });
 
-    const [revenueRows, expenseRows] = await Promise.all([
-      fetchTabRecent(sheets, spreadsheetId, "Revenue", MAX_ROWS),
-      fetchTabRecent(sheets, spreadsheetId, "Expenses", MAX_ROWS),
-    ]);
+    const revenueRows = await fetchTabChunked(sheets, SPREADSHEET_ID, "Revenue");
+    const expenseRows = await fetchTabChunked(sheets, SPREADSHEET_ID, "Expenses");
 
     const projectMeta = {};
     const ensureMeta = (row) => {
