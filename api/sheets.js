@@ -84,17 +84,19 @@ function toYearMonth(dateStr) {
   return null;
 }
 
-const SPREADSHEET_ID = "1JmvTv2QP1INdgvLIAoYBlnevvQKDmvnjsDxHyjQPTPg";
-
 // ─── Main Handler ─────────────────────────────────────────────────────────────
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   if (req.method === "OPTIONS") return res.status(200).end();
+  if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
 
   try {
-    const spreadsheetId = SPREADSHEET_ID;
+    const { sheetUrl } = req.body;
+    if (!sheetUrl) return res.status(400).json({ error: "sheetUrl is required" });
+
+    const spreadsheetId = extractSheetId(sheetUrl);
     const auth = getAuth();
     const sheets = google.sheets({ version: "v4", auth });
 
@@ -130,13 +132,9 @@ export default async function handler(req, res) {
       const month = toYearMonth(row["Revenue Date"]) || "Unknown";
       const key = `${id}|${month}`;
       if (!revenueByProjectMonth[key]) {
-        revenueByProjectMonth[key] = { id, month, approvals:0, revenue: { deliverablesApproved:0, additionalDeliverables:0, lastMinuteReschedule:0, travel:0, other:0 } };
+        revenueByProjectMonth[key] = { id, month, revenue: { deliverablesApproved:0, additionalDeliverables:0, lastMinuteReschedule:0, travel:0, other:0 } };
       }
       const lineItem = (row["Revenue Line Item"] || "").trim().toLowerCase();
-      // Count "Deliverables approved" rows as the approval denominator
-      if (lineItem === "deliverables approved") {
-        revenueByProjectMonth[key].approvals += 1;
-      }
       const mappedKey = REVENUE_MAP[lineItem];
       if (mappedKey) {
         const amount = parseFloat((row["Revenue Amount"] || "0").replace(/[$,]/g, "")) || 0;
@@ -178,7 +176,6 @@ export default async function handler(req, res) {
         country: meta.country,
         numImages: meta.numImages,
         month,
-        approvals: revenueByProjectMonth[key]?.approvals || 0,
         revenue: rev,
         expenses: exp,
       });
